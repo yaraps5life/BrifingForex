@@ -1,0 +1,47 @@
+name: Daily briefing
+
+on:
+  schedule:
+    # Запуск заранее: бот сам ждёт 07:00 (POST_AT в bot.py).
+    # Остальные запуски запасные: если пост уже вышел, они ничего не делают.
+    - cron: "17 6 * * *"
+      timezone: "Europe/Amsterdam"
+    - cron: "43 6 * * *"
+      timezone: "Europe/Amsterdam"
+    - cron: "23 7 * * *"
+      timezone: "Europe/Amsterdam"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: briefing
+
+jobs:
+  post:
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.ref_name }}
+      - name: Install
+        run: |
+          mkdir -p fonts
+          cp DejaVuSans*.ttf fonts/
+          python3 -m venv /tmp/venv
+          /tmp/venv/bin/pip install -q -r requirements.txt
+      - name: Post
+        env:
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          CHANNEL_ID: ${{ secrets.CHANNEL_ID }}
+          # Ручной запуск публикует всегда, даже если сегодня пост уже был
+          FORCE: ${{ github.event_name == 'workflow_dispatch' && '1' || '' }}
+        run: /tmp/venv/bin/python bot.py
+      - name: Remember the date
+        run: |
+          git config user.name "briefing-bot"
+          git config user.email "briefing-bot@users.noreply.github.com"
+          git add last_sent.txt
+          git diff --cached --quiet || (git commit -m "briefing sent" && git push)
