@@ -28,6 +28,8 @@ jobs:
           ref: ${{ github.ref_name }}
       - name: Install
         run: |
+          mkdir -p fonts
+          cp DejaVuSans*.ttf fonts/
           python3 -m venv /tmp/venv
           /tmp/venv/bin/pip install -q -r requirements.txt
       - name: Post

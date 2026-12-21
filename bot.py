@@ -10,9 +10,7 @@ import os
 import re
 import sys
 import time
-import xml.etree.ElementTree as ET
 from datetime import date, datetime, timedelta, timezone
-from email.utils import parsedate_to_datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -25,32 +23,30 @@ TZ_LABEL = "Амстердам"
 TITLE = "Экономический брифинг"
 POST_AT = "07:00"  # время поста; запуск в briefing.yml должен быть раньше
 DAYS_AHEAD = 14
-MAX_TODAY, MAX_AHEAD, MAX_NEWS = 12, 6, 6
+MAX_TODAY, MAX_AHEAD = 15, 6
+MIN_IMPORTANCE = 2  # 3 = красные, 2 = оранжевые, 1 = все
 BUTTON = ("Календарь Forex Factory", "https://www.forexfactory.com/calendar")
 
 EUROSTAT = "https://ec.europa.eu/eurostat/o/calendars/eventsIcal?theme=0&category=0"
-NEWS = [("ФРС", "https://www.federalreserve.gov/feeds/press_monetary.xml"),
-        ("ЕЦБ", "https://www.ecb.europa.eu/rss/press.html")]
+ONS = "https://www.ons.gov.uk/calendar/releasecalendar"
 
 # (шаблон в названии, русское название, важность 3/2/1)
-# Eurostat публикует и статьи, и обзоры, поэтому берём только эти показатели
 EU_NAMES = [
-    (r"\bflash\b.*\binflation|\binflation\b.*\bflash", "Инфляция HICP, предварительно", 3),
-    (r"\binflation\b|\bHICP\b", "Инфляция HICP", 3),
-    (r"\bGDP\b.*\b(flash|estimate|growth|employment)|\bflash\b.*\bGDP\b", "ВВП еврозоны", 3),
-    (r"^(euro area )?unemployment( rate)?\b", "Безработица", 2),
-    (r"\bindustrial production\b", "Промышленное производство", 2),
-    (r"\bretail trade\b", "Розничная торговля", 2),
-    (r"\bindustrial producer prices\b", "Цены производителей", 2),
-    (r"\binternational trade in goods\b", "Внешняя торговля товарами", 2),
+    (r"^flash estimate inflation", "Инфляция HICP, предварительно", 3),
+    (r"^inflation \(HICP\)", "Инфляция HICP", 2),
+    (r"\bGDP\b", "ВВП еврозоны", 2),
 ]
-EU_SKIP = re.compile(r"overview|statistics explained|publication|webinar|region|article", re.I)
+UK_NAMES = [
+    (r"^Consumer price inflation, UK: \w+ \d{4}$", "Инфляция CPI", 3),
+    (r"^UK Labour Market:? \w+ \d{4}$", "Занятость и зарплаты", 3),
+    (r"^GDP (monthly|first quarterly) estimate, UK: (?!.*time series)", "ВВП", 3),
+    (r"^Retail Sales\W+Great Britain\W+\w+ \d{4}$", "Розничные продажи", 2),
+]
 
 MONTHS = "января февраля марта апреля мая июня июля августа сентября октября ноября декабря".split()
 WEEKDAYS = "понедельник вторник среда четверг пятница суббота воскресенье".split()
 HERE = Path(__file__).resolve().parent
 STATE = HERE / "last_sent.txt"
-TZ_ALIASES = {"US-Eastern": "America/New_York", "US/Eastern": "America/New_York"}
 
 
 # ---------- Загрузка ----------
@@ -71,7 +67,7 @@ def fetch(url):
 
 
 def parse_ics(raw):
-    """Список (день, время datetime или None, название)."""
+    """Список (день, время datetime или None, название, весь текст события)."""
     text = re.sub(r"\r?\n[ \t]", "", raw.decode("utf-8-sig", "replace"))
     if "BEGIN:VCALENDAR" not in text:
         raise ValueError("ответ не похож на календарь")
@@ -85,36 +81,45 @@ def parse_ics(raw):
         title = re.sub(r"\\([,;\\])", r"\1", name.group(1).replace("\\n", " ")).strip()
         try:
             if "T" not in val:
-                out.append((datetime.strptime(val[:8], "%Y%m%d").date(), None, title))
+                out.append((datetime.strptime(val[:8], "%Y%m%d").date(), None, title, block))
                 continue
             dt = datetime.strptime(val[:15], "%Y%m%dT%H%M%S")
             tzid = re.search(r'TZID="?([^;":]+)', params)
             if val.endswith("Z"):
                 zone = timezone.utc
             elif tzid:
-                zone = ZoneInfo(TZ_ALIASES.get(tzid.group(1), tzid.group(1)))
+                zone = ZoneInfo(tzid.group(1))
             else:
                 zone = TZ
             local = dt.replace(tzinfo=zone).astimezone(TZ)
-            out.append((local.date(), local, title))
+            out.append((local.date(), local, title, block))
         except (ValueError, KeyError):
             continue
     return out
 
 
-def load_eurostat():
+def match(events, names, cur):
     res = []
-    for day, at, title in parse_ics(fetch(EUROSTAT)):
-        if EU_SKIP.search(title):
-            continue
-        hit = next(((r, i) for p, r, i in EU_NAMES if re.search(p, title, re.I)), None)
+    for day, at, title, _ in events:
+        hit = next(((ru, imp) for p, ru, imp in names if re.search(p, title, re.I)), None)
         if hit:
-            res.append(dict(day=day, at=at, cur="EUR", imp=hit[1], title=hit[0]))
+            res.append(dict(day=day, at=at, cur=cur, imp=hit[1], title=hit[0]))
     return res
 
 
-def load_csv(name, zone):
-    """События из файла; время в файле указано в поясе zone."""
+def load_eurostat():
+    # В календаре есть и статьи, и обзоры; нужны только евроиндикаторы
+    events = [e for e in parse_ics(fetch(EUROSTAT)) if "Euro indicators release" in e[3]]
+    return match(events, EU_NAMES, "EUR")
+
+
+def load_ons():
+    events = [e for e in parse_ics(fetch(ONS)) if not re.search(r"STATUS:(Cancel|Postpon)", e[3], re.I)]
+    return match(events, UK_NAMES, "GBP")
+
+
+def load_csv(name):
+    """События из файла. Время в поясе из колонки timezone, без неё в TZ."""
     path, res = HERE / name, []
     if not path.exists():
         return res
@@ -123,58 +128,38 @@ def load_csv(name, zone):
             try:
                 day = date.fromisoformat(row["date"].strip())
                 t = (row["time"] or "").strip()
+                zone = ZoneInfo((row.get("timezone") or "").strip() or str(TZ))
                 at = datetime.combine(day, datetime.strptime(t, "%H:%M").time(), zone).astimezone(TZ) if t else None
                 imp = min(3, max(1, int(row["importance"] or 2)))
-                res.append(dict(day=day, at=at, cur=row["currency"].strip().upper()[:3],
+                res.append(dict(day=at.date() if at else day, at=at, cur=row["currency"].strip().upper()[:3],
                                 imp=imp, title=row["title"].strip()))
-            except (ValueError, KeyError, AttributeError, TypeError) as e:
+            except (ValueError, KeyError, AttributeError, TypeError) as e:  # ошибка в строке
                 print(f"{name}, строка {n} пропущена: {e}")
     return res
 
 
-def load_news(source, url, now):
-    # В понедельник захватываем и выходные
-    since = now - timedelta(hours=72 if now.weekday() == 0 else 24)
-    res = []
-    for item in ET.fromstring(fetch(url).strip()).iter("item"):
-        title = html.unescape(" ".join((item.findtext("title") or "").split()))
-        stamp = item.findtext("pubDate")
-        if not title or not stamp:
-            continue
-        at = parsedate_to_datetime(stamp)
-        at = (at if at.tzinfo else at.replace(tzinfo=timezone.utc)).astimezone(TZ)
-        if since <= at <= now:
-            res.append(dict(at=at, src=source, title=title, link=(item.findtext("link") or "").strip()))
-    return res
-
-
 def collect(now):
-    # Даты США лежат в файле: сайт BLS не пускает ботов с серверов GitHub
-    us = load_csv("us_schedule.csv", ZoneInfo("America/New_York"))
-    if not us or max(e["day"] for e in us) < now.date() + timedelta(30):
-        print("Пора обновить us_schedule.csv: даты США заканчиваются. https://www.bls.gov/schedule/")
-    events, news, failed = load_csv("my_events.csv", TZ) + us, [], []
-    jobs = [("Eurostat", load_eurostat, events)]
-    jobs += [(s, lambda s=s, u=u: load_news(s, u, now), news) for s, u in NEWS]
-    for name, fn, target in jobs:
+    today = now.date()
+    fixed = [e for p in sorted(HERE.glob("schedule_*.csv")) for e in load_csv(p.name)]
+    if not fixed or max(e["day"] for e in fixed) < today + timedelta(14):
+        print("Пора добавить расписание на новый год: schedule_ГОД.csv")
+    events, failed = load_csv("my_events.csv") + fixed, []
+    for name, fn in (("Eurostat", load_eurostat), ("ONS", load_ons)):
         try:
             got = fn()
-            target += got
+            events += got
             print(f"{name}: {len(got)}")
         except Exception as e:
             print(f"{name}: ошибка: {e}")
             failed.append(name)
-    if len(failed) == len(jobs):
-        sys.exit("Ни один источник не ответил, пост не публикую.")
 
+    events = [e for e in events if e["imp"] >= MIN_IMPORTANCE]
     uniq = {(e["day"], e["cur"], e["title"]): e for e in events}.values()
-    order = lambda e: (e["day"], e["at"] is None, e["at"] or now)
+    order = lambda e: (e["day"], e["at"] is None, e["at"] or now, -e["imp"], e["cur"])
     top = lambda items, n: sorted(sorted(items, key=lambda e: (-e["imp"], order(e)))[:n], key=order)
-    today = now.date()
     return dict(
         today=top([e for e in uniq if e["day"] == today], MAX_TODAY),
-        ahead=top([e for e in uniq if today < e["day"] <= today + timedelta(DAYS_AHEAD)], MAX_AHEAD),
-        news=sorted(news, key=lambda n: n["at"], reverse=True)[:MAX_NEWS],
+        ahead=sorted([e for e in uniq if today < e["day"] <= today + timedelta(DAYS_AHEAD)], key=order)[:MAX_AHEAD],
         failed=failed)
 
 
@@ -244,9 +229,9 @@ def render(data, now, path):
 
     section("Сегодня")
     for e in data["today"]:
-        row(e["at"].strftime("%H:%M") if e["at"] else "днём", e["cur"], e["title"], e["imp"])
+        row(e["at"].strftime("%H:%M") if e["at"] else "—", e["cur"], e["title"], e["imp"])
     if not data["today"]:
-        empty("Важных публикаций в календаре нет")
+        empty("Важных событий нет")
     y += 18
     if data["ahead"]:
         section("Впереди")
@@ -254,20 +239,16 @@ def render(data, now, path):
             row(e["day"].strftime("%d.%m") + (e["at"].strftime(" %H:%M") if e["at"] else ""),
                 e["cur"], e["title"], e["imp"])
         y += 18
-    if data["news"]:
-        section("Новости центробанков")
-        for n in data["news"]:
-            row(n["at"].strftime("%d.%m %H:%M"), n["src"], n["title"])
-        y += 18
-
     small = font(20)
     x = M
-    for imp, name in ((3, "высокая"), (2, "средняя"), (1, "низкая важность")):
+    for imp, name in ((3, "высокая важность"), (2, "средняя"), (1, "низкая")):
+        if imp < MIN_IMPORTANCE:
+            continue
         d.ellipse((x, y + 5, x + 14, y + 19), fill=DOT[imp])
         d.text((x + 22, y), name, font=small, fill=MUTED)
         x += 50 + int(small.getlength(name))
     y += 32
-    d.text((M, y), f"Время: {TZ_LABEL}. Источники: BLS, Eurostat, ФРС, ЕЦБ. Перевод и отбор наши.",
+    d.text((M, y), f"Время: {TZ_LABEL}. Данные: календари статслужб и центробанков. Перевод и отбор наши.",
            font=small, fill=MUTED)
     y += 30
     if data["failed"]:
@@ -277,18 +258,8 @@ def render(data, now, path):
 
 
 # ---------- Telegram ----------
-def caption(data, now):
-    text = f"<b>{html.escape(TITLE)}, {now.day} {MONTHS[now.month - 1]}</b>"
-    size = len(text)  # лимит Telegram: 1024 видимых символа
-    for n in data["news"]:
-        if not n["link"].startswith("https://"):
-            continue
-        size += len(n["src"]) + len(n["title"]) + 5
-        if size > 950:
-            break
-        text += (f'\n\n{n["src"]}: <a href="{html.escape(n["link"], quote=True)}">'
-                 f'{html.escape(n["title"])}</a>')
-    return text
+def caption(now):
+    return f"<b>{html.escape(TITLE)}, {now.day} {MONTHS[now.month - 1]}</b>"
 
 
 def check_secrets():
@@ -342,7 +313,7 @@ def main():
     if preview:
         print("Готово: preview.png")
         return
-    send(path, caption(data, now))
+    send(path, caption(now))
     STATE.write_text(today + "\n")
     print("Опубликовано.")
 
