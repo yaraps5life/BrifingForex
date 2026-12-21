@@ -28,24 +28,11 @@ DAYS_AHEAD = 14
 MAX_TODAY, MAX_AHEAD, MAX_NEWS = 12, 6, 6
 BUTTON = ("Календарь Forex Factory", "https://www.forexfactory.com/calendar")
 
-BLS = "https://www.bls.gov/schedule/news_release/bls.ics"
 EUROSTAT = "https://ec.europa.eu/eurostat/o/calendars/eventsIcal?theme=0&category=0"
 NEWS = [("ФРС", "https://www.federalreserve.gov/feeds/press_monetary.xml"),
         ("ЕЦБ", "https://www.ecb.europa.eu/rss/press.html")]
 
 # (шаблон в названии, русское название, важность 3/2/1)
-US_NAMES = [
-    (r"^Employment Situation( for .*)?$", "Занятость в США (Non-Farm Payrolls)", 3),
-    (r"^Consumer Price Index", "Инфляция CPI", 3),
-    (r"^Producer Price Index", "Цены производителей PPI", 3),
-    (r"^Job Openings and Labor Turnover", "Открытые вакансии JOLTS", 2),
-    (r"^Employment Cost Index", "Индекс стоимости труда", 2),
-    (r"^Productivity and Costs \(", "Производительность и затраты на труд", 2),
-    (r"Import and Export Price", "Цены импорта и экспорта", 2),
-    (r"^Real Earnings", "Реальные заработки", 1),
-    (r"^Metropolitan Area Employment", "Безработица по агломерациям", 1),
-    (r"^State Employment and Unemployment", "Занятость по штатам", 1),
-]
 # Eurostat публикует и статьи, и обзоры, поэтому берём только эти показатели
 EU_NAMES = [
     (r"\bflash\b.*\binflation|\binflation\b.*\bflash", "Инфляция HICP, предварительно", 3),
@@ -115,14 +102,6 @@ def parse_ics(raw):
     return out
 
 
-def load_bls():
-    res = []
-    for day, at, title in parse_ics(fetch(BLS)):
-        ru, imp = next(((r, i) for p, r, i in US_NAMES if re.search(p, title, re.I)), (title, 1))
-        res.append(dict(day=day, at=at, cur="USD", imp=imp, title=ru))
-    return res
-
-
 def load_eurostat():
     res = []
     for day, at, title in parse_ics(fetch(EUROSTAT)):
@@ -134,8 +113,9 @@ def load_eurostat():
     return res
 
 
-def load_manual():
-    path, res = HERE / "my_events.csv", []
+def load_csv(name, zone):
+    """События из файла; время в файле указано в поясе zone."""
+    path, res = HERE / name, []
     if not path.exists():
         return res
     with path.open(encoding="utf-8-sig", newline="") as f:
@@ -143,12 +123,12 @@ def load_manual():
             try:
                 day = date.fromisoformat(row["date"].strip())
                 t = (row["time"] or "").strip()
-                at = datetime.combine(day, datetime.strptime(t, "%H:%M").time(), TZ) if t else None
+                at = datetime.combine(day, datetime.strptime(t, "%H:%M").time(), zone).astimezone(TZ) if t else None
                 imp = min(3, max(1, int(row["importance"] or 2)))
                 res.append(dict(day=day, at=at, cur=row["currency"].strip().upper()[:3],
                                 imp=imp, title=row["title"].strip()))
             except (ValueError, KeyError, AttributeError, TypeError) as e:
-                print(f"my_events.csv, строка {n} пропущена: {e}")
+                print(f"{name}, строка {n} пропущена: {e}")
     return res
 
 
@@ -169,8 +149,12 @@ def load_news(source, url, now):
 
 
 def collect(now):
-    events, news, failed = load_manual(), [], []
-    jobs = [("BLS", load_bls, events), ("Eurostat", load_eurostat, events)]
+    # Даты США лежат в файле: сайт BLS не пускает ботов с серверов GitHub
+    us = load_csv("us_schedule.csv", ZoneInfo("America/New_York"))
+    if not us or max(e["day"] for e in us) < now.date() + timedelta(30):
+        print("Пора обновить us_schedule.csv: даты США заканчиваются. https://www.bls.gov/schedule/")
+    events, news, failed = load_csv("my_events.csv", TZ) + us, [], []
+    jobs = [("Eurostat", load_eurostat, events)]
     jobs += [(s, lambda s=s, u=u: load_news(s, u, now), news) for s, u in NEWS]
     for name, fn, target in jobs:
         try:
@@ -201,7 +185,9 @@ DOT = {3: "#d62828", 2: "#f08c00", 1: "#b6bec8"}
 
 
 def font(size, bold=False):
-    return ImageFont.truetype(str(HERE / "fonts" / f"DejaVuSans{'-Bold' if bold else ''}.ttf"), size)
+    name = f"DejaVuSans{'-Bold' if bold else ''}.ttf"
+    path = HERE / "fonts" / name
+    return ImageFont.truetype(str(path if path.exists() else HERE / name), size)
 
 
 def wrap(text, f, width, limit=2):
@@ -305,10 +291,14 @@ def caption(data, now):
     return text
 
 
+def check_secrets():
+    missing = [n for n in ("BOT_TOKEN", "CHANNEL_ID") if not os.getenv(n, "").strip()]
+    if missing:
+        sys.exit("Не задан секрет: " + ", ".join(missing))
+
+
 def send(path, text):
-    token, chat = os.getenv("BOT_TOKEN", "").strip(), os.getenv("CHANNEL_ID", "").strip()
-    if not token or not chat:
-        sys.exit("Не заданы секреты BOT_TOKEN и CHANNEL_ID.")
+    token, chat = os.environ["BOT_TOKEN"].strip(), os.environ["CHANNEL_ID"].strip()
     markup = {"inline_keyboard": [[{"text": BUTTON[0], "url": BUTTON[1]}]]}
     try:
         with open(path, "rb") as f:
@@ -341,6 +331,8 @@ def main():
     if not preview and not os.getenv("FORCE") and STATE.exists() and STATE.read_text().strip() == today:
         print("Сегодня уже опубликовано.")
         return
+    if not preview:
+        check_secrets()
     if not preview and not os.getenv("FORCE"):
         wait_for_post_time()
         now = datetime.now(TZ)
